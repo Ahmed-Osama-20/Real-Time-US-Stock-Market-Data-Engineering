@@ -1,8 +1,0 @@
-# Dependencies used by the Kafka producer and consumer containers.
-confluent-kafka==2.4.0
-numpy==1.26.4
-pandas==2.2.2
-requests==2.32.3
-python-dotenv==1.0.1
-kaggle==2.2.5
-six==1.17.0
