@@ -1,0 +1,806 @@
+# Licensed to the Apache Software Foundation (ASF) under one
+# or more contributor license agreements.  See the NOTICE file
+# distributed with this work for additional information
+# regarding copyright ownership.  The ASF licenses this file
+# to you under the Apache License, Version 2.0 (the
+# "License"); you may not use this file except in compliance
+# with the License.  You may obtain a copy of the License at
+#
+#   http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing,
+# software distributed under the License is distributed on an
+# "AS IS" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY
+# KIND, either express or implied.  See the License for the
+# specific language governing permissions and limitations
+# under the License.
+# pylint: disable=invalid-name
+from __future__ import annotations
+
+import contextlib
+import logging
+import os
+import re
+from datetime import datetime
+from typing import Any, Callable, cast, Optional
+from urllib import parse
+
+from flask import (
+    abort,
+    current_app as app,
+    g,
+    make_response,
+    redirect,
+    request,
+    Response,
+    send_file,
+    url_for,
+)
+from flask_appbuilder import expose
+from flask_appbuilder.security.decorators import (
+    has_access,
+    has_access_api,
+)
+from flask_babel import gettext as __, lazy_gettext as _
+from flask_babel.speaklater import LazyString
+from werkzeug.utils import safe_join
+
+from superset import (
+    db,
+    event_logger,
+    is_feature_enabled,
+    security_manager,
+)
+from superset.commands.chart.exceptions import ChartNotFoundError
+from superset.commands.chart.warm_up_cache import ChartWarmUpCacheCommand
+from superset.commands.dashboard.exceptions import DashboardAccessDeniedError
+from superset.commands.dashboard.permalink.get import GetDashboardPermalinkCommand
+from superset.commands.explore.form_data.get import GetFormDataCommand
+from superset.commands.explore.form_data.parameters import CommandParameters
+from superset.commands.explore.get import _authorize_datasource
+from superset.commands.explore.permalink.get import GetExplorePermalinkCommand
+from superset.commands.temporary_cache.exceptions import TemporaryCacheCreateFailedError
+from superset.connectors.sqla.models import BaseDatasource, SqlaTable
+from superset.daos.chart import ChartDAO
+from superset.daos.datasource import DatasourceDAO
+from superset.daos.exceptions import DatasourceNotFound
+from superset.dashboards.permalink.exceptions import DashboardPermalinkGetFailedError
+from superset.exceptions import (
+    SupersetException,
+    SupersetSecurityException,
+)
+from superset.explore.permalink.exceptions import ExplorePermalinkGetFailedError
+from superset.models.core import Database
+from superset.models.dashboard import Dashboard
+from superset.models.slice import Slice
+from superset.models.user_attributes import UserAttribute
+from superset.superset_typing import FlaskResponse
+from superset.tasks.utils import get_current_user
+from superset.translations.utils import get_language_pack, get_language_pack_version
+from superset.utils import core as utils, json
+from superset.utils.core import (
+    DatasourceType,
+    get_user_id,
+    ReservedUrlParameters,
+)
+from superset.views.base import (
+    api,
+    BaseSupersetView,
+    common_bootstrap_payload,
+    deprecated,
+    json_error_response,
+    json_success,
+)
+from superset.views.error_handling import handle_api_exception
+from superset.views.utils import (
+    bootstrap_user_data,
+    get_datasource_info,
+    get_explore_redirect_url,
+    get_form_data,
+    redirect_to_login,
+    sanitize_datasource_data,
+)
+
+logger = logging.getLogger(__name__)
+
+# Lazy on purpose: a module-level constant is evaluated at import time,
+# outside any request, so eager gettext would freeze it in the default
+# locale forever. Lazy at module scope, coerced with str() at the point of
+# use inside a request — the mirror of the "eager __() in request context"
+# convention for inline error bodies.
+DATASOURCE_MISSING_ERR: LazyString = _("The data source seems to have been deleted")
+
+SqlResults = dict[str, Any]
+
+# Matches the locale codes Superset actually ships: a 2-3 letter language
+# subtag, optionally followed by a 2-letter region subtag ("pt_BR") or a
+# 4-letter script subtag ("sr_Latn").
+LANGUAGE_CODE_RE: re.Pattern[str] = re.compile(
+    r"^[a-z]{2,3}(_[A-Z]{2}|_[A-Z][a-z]{3})?$"
+)
+
+
+class Superset(BaseSupersetView):
+    """The base views for Superset!"""
+
+    # Flask-AppBuilder's BaseView auto-derives `route_base` from the class
+    # name, which would mount every @expose route under `/superset/...`. That
+    # collides catastrophically with subdirectory deployments: AppRootMiddle-
+    # ware strips the configured root from PATH_INFO and sets SCRIPT_NAME, so
+    # url_for emits `/superset/superset/...` (doubled), and the in-rule
+    # `/superset` prefix no longer matches the post-strip PATH_INFO — making
+    # the routes themselves unreachable. Mount at the root so the application
+    # root applies exactly once via SCRIPT_NAME / basename.
+    route_base = ""
+
+    logger = logging.getLogger(__name__)
+
+    @has_access
+    @event_logger.log_this
+    @expose("/slice/<int:slice_id>/")
+    def slice(self, slice_id: int) -> FlaskResponse:
+        _, slc = get_form_data(slice_id, use_slice_data=True)
+        if not slc:
+            abort(404)
+        form_data = parse.quote(json.dumps({"slice_id": slice_id}))
+        endpoint_params = {"form_data": f"{form_data}"}
+
+        if ReservedUrlParameters.is_standalone_mode():
+            endpoint_params[ReservedUrlParameters.STANDALONE.value] = "true"
+        return redirect(url_for("ExploreView.root", **endpoint_params))
+
+    @has_access
+    @event_logger.log_this
+    @expose(
+        "/explore/<datasource_type>/<int:datasource_id>/",
+        methods=(
+            "GET",
+            "POST",
+        ),
+    )
+    @expose(
+        "/explore/",
+        methods=(
+            "GET",
+            "POST",
+        ),
+    )
+    @deprecated()
+    # pylint: disable=too-many-locals,too-many-branches,too-many-statements
+    def explore(  # noqa: C901
+        self,
+        datasource_type: str | None = None,
+        datasource_id: int | None = None,
+        key: str | None = None,
+    ) -> FlaskResponse:
+        if request.method == "GET":
+            # Share the form_data → form_data_key cache-and-redirect contract
+            # with `ExploreView.root` via the lifted helper. Helper returns
+            # ``None`` for: empty/non-dict form_data, missing datasource,
+            # malformed datasource, invalid `DatasourceType`,
+            # cache-write failure (loop guard), and "already at target" loop
+            # guard. Falling through to `super().render_app_template()` kills
+            # the typed-entry `/explore/<dst>/<int:dsid>/` GET loop that the
+            # `isinstance(dict)` gate alone missed.
+            redirect_url = get_explore_redirect_url()
+            if redirect_url:
+                return redirect(redirect_url)
+            return super().render_app_template()
+
+        initial_form_data = {}
+
+        if key is not None:
+            command = GetExplorePermalinkCommand(key)
+            try:
+                if permalink_value := command.run():
+                    state = permalink_value["state"]
+                    initial_form_data = state["formData"]
+                    url_params = state.get("urlParams")
+                    if url_params:
+                        initial_form_data["url_params"] = dict(url_params)
+                else:
+                    return json_error_response(
+                        __("Error: permalink state not found"), status=404
+                    )
+            except (ChartNotFoundError, ExplorePermalinkGetFailedError) as ex:
+                return json_error_response(
+                    __("Error: %(msg)s", msg=ex.message), status=404
+                )
+        elif form_data_key := request.args.get("form_data_key"):
+            parameters = CommandParameters(key=form_data_key)
+            value = GetFormDataCommand(parameters).run()
+            initial_form_data = json.loads(value) if value else {}
+
+        if not initial_form_data:
+            slice_id = request.args.get("slice_id")
+            dataset_id = request.args.get("dataset_id")
+            if slice_id:
+                initial_form_data["slice_id"] = slice_id
+            elif dataset_id:
+                initial_form_data["datasource"] = f"{dataset_id}__table"
+
+        form_data, slc = get_form_data(
+            use_slice_data=True, initial_form_data=initial_form_data
+        )
+
+        query_context = request.form.get("query_context")
+
+        try:
+            datasource_id, datasource_type = get_datasource_info(
+                datasource_id, datasource_type, form_data
+            )
+        except SupersetException:
+            datasource_id = None
+            # fallback unknown datasource to table type
+            datasource_type = SqlaTable.type
+
+        datasource: BaseDatasource | None = None
+        if datasource_id is not None:
+            with contextlib.suppress(DatasourceNotFound):
+                datasource = DatasourceDAO.get_datasource(
+                    cast(str, datasource_type),
+                    datasource_id,
+                )
+
+        # Enforce per-datasource access before rendering its metadata.
+        if datasource:
+            _authorize_datasource(datasource, None)
+
+        viz_type = form_data.get("viz_type")
+        if (
+            not viz_type
+            and datasource
+            and getattr(datasource, "default_endpoint", None)
+        ):
+            return redirect(datasource.default_endpoint)
+
+        selectedColumns = []  # noqa: N806
+
+        if "selectedColumns" in form_data:
+            selectedColumns = form_data.pop("selectedColumns")  # noqa: N806
+
+        if "viz_type" not in form_data:
+            form_data["viz_type"] = app.config["DEFAULT_VIZ_TYPE"]
+            if app.config["DEFAULT_VIZ_TYPE"] == "table":
+                all_columns = []
+                for x in selectedColumns:
+                    all_columns.append(x["name"])
+                form_data["all_columns"] = all_columns
+
+        # slc perms
+        slice_add_perm = security_manager.can_access("can_write", "Chart")
+        slice_overwrite_perm = security_manager.is_editor(slc) if slc else False
+        if is_feature_enabled("GRANULAR_EXPORT_CONTROLS"):
+            slice_download_perm = security_manager.can_access(
+                "can_export_data", "Superset"
+            )
+        else:
+            slice_download_perm = security_manager.can_access("can_csv", "Superset")
+
+        form_data["datasource"] = str(datasource_id) + "__" + cast(str, datasource_type)
+
+        # On explore, merge legacy and extra filters into the form data
+        utils.convert_legacy_filters_into_adhoc(form_data)
+        utils.merge_extra_filters(form_data)
+
+        # merge request url params
+        if request.method == "GET":
+            utils.merge_request_params(form_data, request.args)
+
+        # handle save or overwrite
+        action = request.args.get("action")
+
+        if action == "overwrite" and not slice_overwrite_perm:
+            return json_error_response(
+                __("You don't have the rights to alter this chart"),
+                status=403,
+            )
+
+        # Externally managed charts refuse the legacy overwrite too: this
+        # path assigns request values (params, query_context, ...) directly
+        # to the loaded chart and persists via ChartDAO.update, bypassing
+        # UpdateChartCommand's raise_if_managed_externally gate. Same 403
+        # message as the editorship denial above, so nothing new is
+        # disclosed (see superset/commands/utils.py).
+        if action == "overwrite" and slc is not None and slc.is_managed_externally:
+            return json_error_response(
+                __("You don't have the rights to alter this chart"),
+                status=403,
+            )
+
+        if action == "saveas" and not slice_add_perm:
+            return json_error_response(
+                __("You don't have the rights to create a chart"),
+                status=403,
+            )
+
+        if action in ("saveas", "overwrite") and datasource:
+            return self.save_or_overwrite_slice(
+                slc,
+                slice_add_perm,
+                slice_overwrite_perm,
+                slice_download_perm,
+                datasource.id,
+                datasource.type,
+                datasource.name,
+                query_context,
+            )
+        if datasource is None:
+            return json_error_response(DATASOURCE_MISSING_ERR, status=404)
+
+        # The SPA reads its chart state through the Explore API, not from the
+        # legacy HTML bootstrap. Cache the normalized POST body before switching
+        # to GET so the selected metrics, filters and chart type survive.
+        redirect_url = get_explore_redirect_url(form_data)
+        if redirect_url is None:
+            return json_error_response(
+                TemporaryCacheCreateFailedError.message, status=500
+            )
+        return redirect(redirect_url, code=303)
+
+    @staticmethod
+    def save_or_overwrite_slice(  # noqa: C901
+        # pylint: disable=too-many-arguments,too-many-locals
+        slc: Slice | None,
+        slice_add_perm: bool,
+        slice_overwrite_perm: bool,
+        slice_download_perm: bool,
+        datasource_id: int,
+        datasource_type: str,
+        datasource_name: str,
+        query_context: str | None = None,
+    ) -> FlaskResponse:
+        """Save or overwrite a slice"""
+        slice_name = request.args.get("slice_name")
+        action = request.args.get("action")
+        form_data = get_form_data()[0]
+
+        if action == "saveas":
+            if "slice_id" in form_data:
+                form_data.pop("slice_id")  # don't save old slice_id
+            from superset.subjects.utils import (
+                get_default_viewers_for_new_asset,
+                get_user_subject,
+            )
+
+            editors = []
+            if g.user:
+                subj = get_user_subject(g.user.id)
+                if subj:
+                    editors.append(subj)
+            slc = Slice(
+                editors=editors,
+                viewers=get_default_viewers_for_new_asset(
+                    g.user.id if g.user else None
+                ),
+            )
+
+        utils.remove_extra_adhoc_filters(form_data)
+
+        # Resolve and validate the dashboard target before touching the
+        # chart: a failed dashboard check must not leave a chart behind.
+        # On overwrite the loaded chart is already persistent, so fields
+        # assigned before this check would be committed by the request's
+        # event-log commit even when the request is refused.
+        dash: Dashboard | None = None
+
+        save_to_dashboard_id = request.args.get("save_to_dashboard_id")
+        new_dashboard_name = request.args.get("new_dashboard_name")
+        if save_to_dashboard_id:
+            # Adding the chart to an existing dashboard
+            try:
+                dashboard_id = int(save_to_dashboard_id)
+            except ValueError:
+                return json_error_response(
+                    __("Invalid dashboard id: %(id)s", id=save_to_dashboard_id),
+                    status=400,
+                )
+            dash = db.session.query(Dashboard).filter_by(id=dashboard_id).one_or_none()
+            if dash is None:
+                return json_error_response(
+                    __("Dashboard %(id)s not found", id=save_to_dashboard_id),
+                    status=404,
+                )
+            # check edit dashboard permissions
+            dash_overwrite_perm = security_manager.is_editor(dash)
+            if not dash_overwrite_perm:
+                return json_error_response(
+                    __("You don't have the rights to alter this dashboard"),
+                    status=403,
+                )
+        elif new_dashboard_name:
+            # Creating and adding to a new dashboard
+            # check create dashboard permissions
+            dash_add_perm = security_manager.can_access("can_write", "Dashboard")
+            if not dash_add_perm:
+                return json_error_response(
+                    __("You don't have the rights to create a dashboard"),
+                    status=403,
+                )
+
+        assert slc
+        slc.params = json.dumps(form_data, indent=2, sort_keys=True)
+        slc.datasource_name = datasource_name
+        slc.viz_type = form_data["viz_type"]
+        slc.datasource_type = datasource_type
+        slc.datasource_id = datasource_id
+        slc.last_saved_by = g.user
+        slc.last_saved_at = datetime.now()
+        slc.slice_name = slice_name
+        slc.query_context = query_context
+
+        if action == "saveas" and slice_add_perm:
+            ChartDAO.create(slc)
+            db.session.commit()  # pylint: disable=consider-using-transaction
+        elif action == "overwrite" and slice_overwrite_perm:
+            ChartDAO.update(slc)
+            db.session.commit()  # pylint: disable=consider-using-transaction
+
+        if new_dashboard_name and dash is None:
+            # Creating the new dashboard now that the chart is saved
+            from superset.subjects.utils import (
+                get_default_viewers_for_new_asset,
+                get_user_subject,
+            )
+
+            editors = []
+            if g.user:
+                subj = get_user_subject(g.user.id)
+                if subj:
+                    editors.append(subj)
+            dash = Dashboard(
+                dashboard_title=request.args.get("new_dashboard_name"),
+                editors=editors,
+                viewers=get_default_viewers_for_new_asset(
+                    g.user.id if g.user else None
+                ),
+            )
+            # SQLAlchemy 2.0 removes the legacy cascade_backrefs behavior, so
+            # appending `slc` (persistent) to this new, transient dash.slices
+            # below no longer implicitly adds `dash` to the session via the
+            # Slice.dashboards backref - it must be added explicitly.
+            db.session.add(dash)
+
+        if dash and slc not in dash.slices:
+            dash.slices.append(slc)
+            db.session.commit()  # pylint: disable=consider-using-transaction
+
+        response = {
+            "can_add": slice_add_perm,
+            "can_download": slice_download_perm,
+            "form_data": slc.form_data,
+            "slice": slc.data,
+            "dashboard_url": dash.url if dash else None,
+            "dashboard_id": dash.id if dash else None,
+        }
+
+        if dash and request.args.get("goto_dash") == "true":
+            response.update({"dashboard": dash.url})
+
+        return json_success(json.dumps(response))
+
+    @event_logger.log_this
+    @api
+    @has_access_api
+    @expose("/warm_up_cache/", methods=("GET",))
+    @deprecated(new_target="api/v1/chart/warm_up_cache/")
+    def warm_up_cache(self) -> FlaskResponse:
+        """Warms up the cache for the slice or table.
+
+        Note for slices a force refresh occurs.
+
+        In terms of the `extra_filters` these can be obtained from records in the JSON
+        encoded `logs.json` column associated with the `explore` action.
+        """
+        slice_id = request.args.get("slice_id")
+        dashboard_id = request.args.get("dashboard_id")
+        table_name = request.args.get("table_name")
+        db_name = request.args.get("db_name")
+        extra_filters = request.args.get("extra_filters")
+        slices: list[Slice] = []
+
+        if not slice_id and not (table_name and db_name):
+            return json_error_response(
+                __(
+                    "Malformed request. slice_id or table_name and db_name "
+                    "arguments are expected"
+                ),
+                status=400,
+            )
+        if slice_id:
+            slices = db.session.query(Slice).filter_by(id=slice_id).all()
+            if not slices:
+                return json_error_response(
+                    __("Chart %(id)s not found", id=slice_id), status=404
+                )
+        elif table_name and db_name:
+            table = (
+                db.session.query(SqlaTable)
+                .join(Database)
+                .filter(
+                    Database.database_name == db_name,
+                    SqlaTable.table_name == table_name,
+                )
+            ).one_or_none()
+            if not table:
+                return json_error_response(
+                    __(
+                        "Table %(table)s wasn't found in the database %(db)s",
+                        table=table_name,
+                        db=db_name,
+                    ),
+                    status=404,
+                )
+            slices = (
+                db.session.query(Slice)
+                .filter_by(datasource_id=table.id, datasource_type=table.type)
+                .all()
+            )
+
+        return json_success(
+            json.dumps(
+                [
+                    {
+                        "slice_id" if key == "chart_id" else key: value
+                        for key, value in ChartWarmUpCacheCommand(
+                            slc, dashboard_id, extra_filters
+                        )
+                        .run(skip_disabled=True)
+                        .items()
+                    }
+                    for slc in slices
+                ],
+                default=json.base_json_conv,
+            ),
+        )
+
+    def _dashboard_error_response(self, status: int) -> FlaskResponse:
+        """Render the dashboard SPA for browser errors, preserving the HTTP status."""
+        if "text/html" not in request.accept_mimetypes:
+            abort(status)
+
+        return make_response(
+            self.render_app_template(
+                title=__("Forbidden") if status == 403 else __("Page not found"),
+                standalone_mode=ReservedUrlParameters.is_standalone_mode(),
+            ),
+            status,
+        )
+
+    @has_access
+    @expose("/dashboard/<dashboard_id_or_slug>/")
+    @event_logger.log_this_with_extra_payload
+    def dashboard(
+        self,
+        dashboard_id_or_slug: str,
+        add_extra_log_payload: Callable[..., None] = lambda **kwargs: None,
+    ) -> FlaskResponse:
+        """
+        Server side rendering for a dashboard.
+
+        :param dashboard_id_or_slug: identifier for dashboard
+        :param add_extra_log_payload: added by `log_this_with_manual_updates`, set a
+            default value to appease pylint
+        """
+
+        dashboard = Dashboard.get(dashboard_id_or_slug)
+
+        if not dashboard:
+            if not get_current_user():
+                return redirect_to_login()
+            return self._dashboard_error_response(404)
+
+        # Redirect anonymous users to login for unpublished dashboards,
+        # in the edge case where a dataset has been shared with public
+        if not get_current_user() and not dashboard.published:
+            return redirect_to_login()
+
+        try:
+            dashboard.raise_for_access()
+        except SupersetSecurityException:
+            if not get_current_user():
+                return redirect_to_login()
+            from superset.utils.filters import is_excluded_by_extra_access
+
+            # Withheld dashboards stay indistinguishable from missing ones,
+            # matching DashboardDAO.get_by_id_or_slug.
+            excluded = is_excluded_by_extra_access("dashboards", dashboard.id)
+            return self._dashboard_error_response(404 if excluded else 403)
+        add_extra_log_payload(
+            dashboard_id=dashboard.id,
+            dashboard_version="v2",
+            dash_edit_perm=(
+                security_manager.is_editor(dashboard)
+                and security_manager.can_access("can_write", "Dashboard")
+            ),
+            edit_mode=(
+                request.args.get(ReservedUrlParameters.EDIT_MODE.value) == "true"
+            ),
+        )
+
+        bootstrap_payload = {
+            "user": bootstrap_user_data(g.user, include_perms=True),
+            "common": common_bootstrap_payload(),
+        }
+        return self.render_app_template(
+            extra_bootstrap_data=bootstrap_payload,
+            title=dashboard.dashboard_title,  # dashboard title is always visible
+            dashboard_description=dashboard.description,
+            standalone_mode=ReservedUrlParameters.is_standalone_mode(),
+        )
+
+    @has_access
+    @expose("/dashboard/p/<key>/", methods=("GET",))
+    def dashboard_permalink(
+        self,
+        key: str,
+    ) -> FlaskResponse:
+        try:
+            value = GetDashboardPermalinkCommand(key).run()
+        except DashboardAccessDeniedError as ex:
+            if not get_current_user():
+                return redirect_to_login()
+            return json_error_response(__("Error: %(msg)s", msg=ex.message), status=404)
+        except DashboardPermalinkGetFailedError as ex:
+            return json_error_response(__("Error: %(msg)s", msg=ex.message), status=404)
+        if not value:
+            return json_error_response(__("permalink state not found"), status=404)
+
+        dashboard_id, state = value["dashboardId"], value.get("state", {})
+        url = url_for(
+            "Superset.dashboard", dashboard_id_or_slug=dashboard_id, permalink_key=key
+        )
+        if url_params := state.get("urlParams"):
+            for param_key, param_val in url_params:
+                # URL-encode every param value (including native_filters) so a
+                # value containing '&'/'#'/'=' cannot inject extra parameters
+                # into the redirect target. Flask decodes the value back on read.
+                params = parse.urlencode([(param_key, param_val)])
+                url = f"{url}&{params}"
+        if original_params := request.query_string.decode():
+            url = f"{url}&{original_params}"
+        if hash_ := state.get("anchor", state.get("hash")):
+            url = f"{url}#{hash_}"
+
+        return redirect(url)
+
+    @api
+    # has_access_api answers anonymous beacons with a 401; has_access would
+    # flash and redirect to /login/, whose response rewrites the session cookie
+    @has_access_api
+    @event_logger.log_this
+    @expose("/log/", methods=("POST",))
+    def log(self) -> FlaskResponse:
+        return Response(status=200)
+
+    @api
+    @handle_api_exception
+    @has_access
+    @event_logger.log_this
+    @expose("/fetch_datasource_metadata")
+    @deprecated(
+        new_target="api/v1/database/<int:pk>/table/<path:table_name>/<schema_name>/"
+    )
+    def fetch_datasource_metadata(self) -> FlaskResponse:
+        """
+        Fetch the datasource metadata.
+
+        :returns: The Flask response
+        :raises SupersetSecurityException: If the user cannot access the resource
+        """
+        datasource_id, datasource_type = request.args["datasourceKey"].split("__")
+        datasource = DatasourceDAO.get_datasource(
+            DatasourceType(datasource_type), int(datasource_id)
+        )
+        # Check if datasource exists
+        if not datasource:
+            return json_error_response(str(DATASOURCE_MISSING_ERR))
+
+        datasource.raise_for_access()
+        return json_success(json.dumps(sanitize_datasource_data(datasource.data)))
+
+    @event_logger.log_this
+    @expose("/language_pack/<lang>/")
+    def language_pack(self, lang: str) -> FlaskResponse:
+        # Only allow expected language formats like "en", "pt_BR", etc.
+        if not LANGUAGE_CODE_RE.match(lang):
+            abort(400, "Invalid language code")
+
+        base_dir = os.path.join(os.path.dirname(__file__), "..", "translations")
+        file_path = safe_join(base_dir, lang, "LC_MESSAGES", "messages.json")
+
+        if file_path and os.path.isfile(file_path):
+            return send_file(file_path, mimetype="application/json")
+
+        return json_error_response(
+            "Language pack doesn't exist on the server", status=404
+        )
+
+    @expose("/language_pack/<lang>/<version>/script.js")
+    def language_pack_script(self, lang: str, version: str) -> FlaskResponse:
+        """Serve the language pack as a content-addressed classic script.
+
+        spa.html loads this BEFORE the entry bundle so translations are
+        configured synchronously (no race with code-split chunks), while the
+        versioned URL lets browsers cache the pack as immutable and pick up a
+        fresh copy whenever translations change.
+
+        Deliberately unauthenticated: translation catalogs are static, public
+        content shipped in the Superset repo, contain no user or tenant data,
+        and must load for anonymous principals (login page, embedded).
+        """
+        # Only allow expected language formats like "en", "pt_BR", etc.
+        if not LANGUAGE_CODE_RE.match(lang):
+            abort(400, "Invalid language code")
+        if not re.match(r"^[0-9a-f]{12}$", version):
+            abort(400, "Invalid language pack version")
+
+        current_version: Optional[str] = get_language_pack_version(lang)
+        if current_version is None:
+            return json_error_response(
+                "Language pack doesn't exist on the server", status=404
+            )
+        pack: Optional[dict[str, Any]] = get_language_pack(lang)
+        if pack is None:
+            return json_error_response(
+                "Language pack doesn't exist on the server", status=404
+            )
+
+        response: Response = Response(
+            f"window.__SUPERSET_LANGUAGE_PACK__ = {json.dumps(pack)};",
+            mimetype="application/javascript; charset=utf-8",
+        )
+        if version == current_version:
+            # Content-addressed URL: safe to cache forever.
+            response.cache_control.public = True
+            response.cache_control.max_age = 31536000
+            response.cache_control.immutable = True
+        else:
+            # Stale or unknown version (e.g. HTML rendered before an upgrade):
+            # serve the current pack but keep caches from pinning it under the
+            # wrong address.
+            response.cache_control.no_cache = True
+        return response
+
+    @event_logger.log_this
+    @expose("/welcome/")
+    def welcome(self) -> FlaskResponse:
+        """Personalized welcome page"""
+        if not g.user or not get_user_id():
+            return redirect_to_login()
+
+        if welcome_dashboard_id := (
+            db.session.query(UserAttribute.welcome_dashboard_id)
+            .filter_by(user_id=get_user_id())
+            .scalar()
+        ):
+            return self.dashboard(dashboard_id_or_slug=str(welcome_dashboard_id))
+
+        payload = {
+            "user": bootstrap_user_data(g.user, include_perms=True),
+            "common": common_bootstrap_payload(),
+        }
+
+        return self.render_app_template(extra_bootstrap_data=payload)
+
+    @has_access
+    @event_logger.log_this
+    @expose("/file-handler")
+    def file_handler(self) -> FlaskResponse:
+        """File handler page for PWA file handling"""
+        if not g.user or not get_user_id():
+            return redirect_to_login()
+
+        payload = {
+            "user": bootstrap_user_data(g.user, include_perms=True),
+            "common": common_bootstrap_payload(),
+        }
+
+        return self.render_app_template(extra_bootstrap_data=payload)
+
+    @has_access
+    @event_logger.log_this
+    @expose("/sqllab/history/", methods=("GET",))
+    @deprecated(new_target="/sqllab/history")
+    def sqllab_history(self) -> FlaskResponse:
+        return redirect(url_for("SqllabView.history"))
